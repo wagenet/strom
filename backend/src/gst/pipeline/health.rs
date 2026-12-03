@@ -364,7 +364,8 @@ impl super::PipelineManager {
                     continue;
                 }
 
-                let mut snapshot = scan_block_health(&elements, &unformed_links.unformed(), &reporters);
+                let mut snapshot =
+                    scan_block_health(&elements, &unformed_links.unformed(), &reporters);
 
                 // A block is only reported once it has looked stalled on
                 // CONFIRMATIONS_BEFORE_FAILED scans in a row. Downgrade the
@@ -996,6 +997,7 @@ mod tests {
             None,
             std::path::PathBuf::from("./media"),
             std::sync::Arc::new(std::sync::Mutex::new(HashMap::new())),
+            Vec::new(),
         )
         .expect("pipeline should build");
 
@@ -1042,6 +1044,7 @@ mod tests {
             None,
             std::path::PathBuf::from("./media"),
             std::sync::Arc::new(std::sync::Mutex::new(HashMap::new())),
+            Vec::new(),
         )
         .expect("pipeline should build");
 
@@ -1108,6 +1111,7 @@ mod tests {
             None,
             std::path::PathBuf::from("./media"),
             std::sync::Arc::new(std::sync::Mutex::new(HashMap::new())),
+            Vec::new(),
         )
         .expect("pipeline should build");
 
@@ -1172,6 +1176,7 @@ mod tests {
             None,
             std::path::PathBuf::from("./media"),
             std::sync::Arc::new(std::sync::Mutex::new(HashMap::new())),
+            Vec::new(),
         )
         .expect("pipeline should build");
 
@@ -1227,6 +1232,7 @@ mod tests {
             None,
             std::path::PathBuf::from("./media"),
             std::sync::Arc::new(std::sync::Mutex::new(HashMap::new())),
+            Vec::new(),
         )
         .expect("pipeline should build");
 
@@ -1308,6 +1314,7 @@ mod tests {
             None,
             std::path::PathBuf::from("./media"),
             std::sync::Arc::new(std::sync::Mutex::new(HashMap::new())),
+            Vec::new(),
         )
         .expect("pipeline should build");
 
@@ -1365,6 +1372,7 @@ mod tests {
             None,
             std::path::PathBuf::from("./media"),
             std::sync::Arc::new(std::sync::Mutex::new(HashMap::new())),
+            Vec::new(),
         )
         .expect("pipeline should build");
 
@@ -1425,6 +1433,7 @@ mod tests {
             None,
             std::path::PathBuf::from("./media"),
             std::sync::Arc::new(std::sync::Mutex::new(HashMap::new())),
+            Vec::new(),
         )
         .expect("pipeline should build");
 
@@ -1648,6 +1657,7 @@ mod tests {
             None,
             std::path::PathBuf::from("./media"),
             std::sync::Arc::new(std::sync::Mutex::new(HashMap::new())),
+            Vec::new(),
         )
         .expect("pipeline should build");
 
