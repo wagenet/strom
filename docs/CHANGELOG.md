@@ -12,6 +12,7 @@ All notable changes to the Strom GStreamer Flow Engine project.
 - WHEP Input (`whepclientsrc`) and WHIP Output (`whipclientsink`): a lost session is rebuilt in place, with backoff, for as long as the flow runs, as `whepsrc` and `whipsink` already do. The block exposes a stable bin under the same element id, with the session element inside it, and replaces that element when the session fails, never connects, or (WHIP Output) the server sends no RTCP receiver report for `receiver_report_timeout` seconds, which now applies to both WHIP Output implementations. While a WHIP Output session is down its inputs are dropped, so upstream keeps running. No new property, event or API; the lost session is not an error of the flow (#1358).
 
 ### Fixed
+- Video Encoder on macOS: `vtenc_h264` and `vtenc_h264_hw` now always get NV12. Behind a GPU vision mixer they got 16-bit RGB, on which VideoToolbox fails at random (`Failed to encode frame N: -12905`), and the encoded output stopped until the flow was restarted.
 - Strip Switcher: two cuts at nearly the same time could shut the gate of the input the second cut had just opened, so that input showed no frames until the second cut finished. A cut now keeps open what another cut in progress shows (#1333).
 
 ### Changed
