@@ -92,6 +92,7 @@ impl PipelineManager {
             elements: HashMap::new(),
             events,
             pending_links: Vec::new(),
+            unformed_links: Default::default(),
             properties: flow.properties.clone(),
             pad_properties: HashMap::new(),
             block_message_handlers: Vec::new(),
@@ -268,7 +269,7 @@ impl PipelineManager {
             let contain_flushing = guarded.contain_flushing.contains(guard_id);
             manager.add_mixer_output_guard(guard_id, contain_flushing)?;
         }
-        let all_links = guarded.links;
+        let all_links = guarded.links.clone();
         debug!("Analyzing links and inserting tee elements if needed...");
         let processed_links = Self::insert_tees_if_needed(&all_links);
         info!(
@@ -293,6 +294,9 @@ impl PipelineManager {
 
         // Link elements according to processed links
         debug!("Linking {} elements...", processed_links.links.len());
+        // The declared links that formed, and the ones nothing will retry.
+        let mut formed = std::collections::HashSet::new();
+        let mut refused = Vec::new();
         for (idx, link) in processed_links.links.iter().enumerate() {
             debug!(
                 "Linking {}/{}: {} -> {}",
@@ -306,10 +310,43 @@ impl PipelineManager {
                     "Could not link immediately: {} -> {} (error: {}). Will retry when pad becomes available.",
                     link.from, link.to, e
                 );
+                // Nothing retries a link whose source pad is already there.
+                let (from_ref, _) = link.to_pad_refs();
+                let pad_name = from_ref.pad_name.as_deref().unwrap_or("src");
+                if manager
+                    .elements
+                    .get(&from_ref.element_id)
+                    .is_some_and(|src| Self::source_pad_is_available(src, pad_name))
+                {
+                    let declared = Self::declared_link(link, &processed_links.tees);
+                    // The failure lands on the block this end belongs to (a
+                    // guard is named for the consumer); the message names the
+                    // link the flow declares.
+                    let block = super::health::owning_block(&declared.to_pad_refs().0.element_id)
+                        .to_string();
+                    let declared = Self::unguarded_link(declared, &guarded.guards, &all_links);
+                    refused.push((block, declared, pad_name.to_string()));
+                }
                 // Store as pending link
                 manager.pending_links.push(link.clone());
             } else {
                 info!("Successfully linked: {} -> {}", link.from, link.to);
+                // A hop into a mixer guard does not reach the consumer.
+                let to_element = link.to_pad_refs().1.element_id;
+                if !guarded.guards.contains(&to_element) {
+                    let declared = Self::declared_link(link, &processed_links.tees);
+                    let declared = Self::unguarded_link(declared, &guarded.guards, &all_links);
+                    formed.insert((declared.from, declared.to));
+                }
+            }
+        }
+        // A link declared twice forms once and is refused the second time.
+        // That link is carrying data, so it is not reported.
+        for (block, link, pad_name) in refused {
+            if !formed.contains(&(link.from.clone(), link.to.clone())) {
+                manager
+                    .unformed_links
+                    .record_for_block(&block, &link, &pad_name, false);
             }
         }
         debug!(
@@ -319,7 +356,7 @@ impl PipelineManager {
 
         // Set up dynamic pad handlers for all elements that might have dynamic pads
         debug!("Setting up dynamic pad handlers...");
-        manager.setup_dynamic_pad_handlers();
+        manager.setup_dynamic_pad_handlers(&processed_links.tees);
         debug!("Dynamic pad handlers set up");
 
         // Note: Pad properties are applied in start() after reaching READY state

@@ -27,15 +27,23 @@
 //! warning, so it does not mark a block failed. `gst_pad_get_task_state()` returns `Stopped`
 //! both for a pad whose task was stopped and for a pad that never had one, so
 //! `Stopped` cannot be told apart from the common case and is not reported.
+//!
+//! A branch that never started is the other thing reported here, and the scan
+//! above cannot see it: with no link there is no pad task to pause, and a tee
+//! with `allow-not-linked=true` - what every block output bus ends in - absorbs
+//! the `not-linked` that would otherwise surface upstream. The flow reaches
+//! `PLAYING` carrying nothing on that branch.
 
 use crate::blocks::builtin::branch_guard::is_in_latched_branch;
 use crate::whip_session_manager::{StallSide, WhipSessionManager};
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, Mutex};
 use strom_types::flow::{
     BlockHealth, BlockHealthCause, BlockHealthStatus, WhipStallFault, WhipStallMedium,
 };
+use strom_types::Link;
 
 /// A pad whose task has been paused while the pipeline is playing.
 struct StalledPad {
@@ -122,15 +130,121 @@ fn stalled_pad_on(element: &gst::Element) -> Option<StalledPad> {
 /// Block elements are namespaced `block_id:internal_id` by `BlockBuildResult`.
 /// A standalone element has no prefix and is reported under its own ID so that
 /// a stall outside a block is not silently dropped.
-fn owning_block(element_id: &str) -> &str {
+pub(super) fn owning_block(element_id: &str) -> &str {
     element_id.split(':').next().unwrap_or(element_id)
+}
+
+/// Links the linker has given up on, recorded as the flow declares them.
+///
+/// A refused link is retried only by the `pad-added` handler on its source
+/// element, so two kinds of refusal are final. Construction records one whose
+/// source pad already exists or can be requested: that pad will not be added
+/// again. The handler records every attempt it makes on a pad that appears
+/// later. A late pad it cannot link gets an auto-tee as its peer, so the pad's
+/// own state cannot show the refusal; the record does.
+///
+/// A link whose source pad has not appeared yet is never recorded. That is
+/// what deferral is for: `decodebin` before it has typefound, a
+/// `whipserversrc` before a publisher arrives.
+///
+/// Recorded links are the ones the flow declares, not the ones construction
+/// rewrote to go through an auto-tee, so a failure names a link and a block the
+/// operator can find.
+#[derive(Clone, Default)]
+pub(crate) struct UnformedLinks(Arc<Mutex<Vec<LinkAttempts>>>);
+
+/// A link that never formed, and the block it fails.
+pub(crate) struct UnformedLink {
+    /// The link as the flow declares it.
+    pub(crate) link: Link,
+    pub(crate) block: String,
+}
+
+impl From<Link> for UnformedLink {
+    /// The block owning the link's source fails.
+    fn from(link: Link) -> Self {
+        let block = owning_block(&link.to_pad_refs().0.element_id).to_string();
+        Self { link, block }
+    }
+}
+
+struct LinkAttempts {
+    block: String,
+    link: Link,
+    /// The latest outcome for each source pad tried: `true` if it linked.
+    pads: Vec<(String, bool)>,
+}
+
+impl UnformedLinks {
+    /// Record the outcome of linking `link` from the source pad `pad`.
+    pub(crate) fn record(&self, link: &Link, pad: &str, formed: bool) {
+        let block = UnformedLink::from(link.clone()).block;
+        self.record_for_block(&block, link, pad, formed);
+    }
+
+    /// [`Self::record`] for a link whose failure belongs to `block`.
+    pub(crate) fn record_for_block(&self, block: &str, link: &Link, pad: &str, formed: bool) {
+        let mut attempts = self.0.lock().unwrap();
+        let index = match attempts
+            .iter()
+            .position(|a| a.link.from == link.from && a.link.to == link.to)
+        {
+            Some(index) => index,
+            None => {
+                attempts.push(LinkAttempts {
+                    block: block.to_string(),
+                    link: link.clone(),
+                    pads: Vec::new(),
+                });
+                attempts.len() - 1
+            }
+        };
+        let pads = &mut attempts[index].pads;
+        match pads.iter_mut().find(|(name, _)| name == pad) {
+            Some(entry) => entry.1 = formed,
+            None => pads.push((pad.to_string(), formed)),
+        }
+    }
+
+    /// Links with no source pad linked, in the order first recorded.
+    ///
+    /// One pad linking is enough: a link asking for `src` is tried against
+    /// every `src_N` a demuxer adds, and only the matching stream links.
+    pub(crate) fn unformed(&self) -> Vec<UnformedLink> {
+        self.0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|a| a.pads.iter().all(|(_, formed)| !formed))
+            .map(|a| UnformedLink {
+                link: a.link.clone(),
+                block: a.block.clone(),
+            })
+            .collect()
+    }
+}
+
+/// Which of the faults the pad scan looks for a block has.
+#[derive(Debug, Default, Clone, Copy)]
+struct Faults {
+    stalled: bool,
+    link_failed: bool,
 }
 
 /// Report health for every block with at least one element in `elements`.
 ///
+/// `unformed_links` are the links the linker gave up on, from
+/// [`UnformedLinks::unformed`].
+///
 /// Call only while the pipeline is playing; a paused task is expected in any
 /// other pipeline state.
-pub(crate) fn scan_block_health(elements: &HashMap<String, gst::Element>) -> Vec<BlockHealth> {
+///
+/// Returns the health of each block, and the faults of the blocks that have any.
+fn scan_block_faults(
+    elements: &HashMap<String, gst::Element>,
+    unformed_links: &[UnformedLink],
+) -> (Vec<BlockHealth>, HashMap<String, Faults>) {
+    let mut faults: HashMap<String, Faults> = HashMap::new();
     let mut by_block: BTreeMap<&str, BlockHealth> = BTreeMap::new();
 
     for (element_id, element) in elements {
@@ -148,6 +262,7 @@ pub(crate) fn scan_block_health(elements: &HashMap<String, gst::Element>) -> Vec
             continue;
         }
         if let Some(stalled) = first_stalled_pad(element) {
+            faults.entry(block_id.to_string()).or_default().stalled = true;
             entry.status = BlockHealthStatus::Failed;
             entry.detail = Some(format!(
                 "pad task paused on {}:{} - this branch is not passing data",
@@ -156,7 +271,33 @@ pub(crate) fn scan_block_health(elements: &HashMap<String, gst::Element>) -> Vec
         }
     }
 
-    by_block.into_values().collect()
+    // Reported against the block owning the source element, which is where the
+    // branch dies, and named ahead of a stall found above: a task parked behind
+    // a link that never formed is the symptom, and the link is the cause. The
+    // stall stays in the detail, since it may be on another branch of the block.
+    // Where a block has several links, the first names it, as in the scan above.
+    let mut named_by_link: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for UnformedLink { link, block } in unformed_links {
+        let block_id = block.as_str();
+        if !named_by_link.insert(block_id.to_string()) {
+            continue;
+        }
+        let Some(entry) = by_block.get_mut(block_id) else {
+            continue;
+        };
+        faults.entry(block_id.to_string()).or_default().link_failed = true;
+        entry.status = BlockHealthStatus::Failed;
+        let mut detail = format!(
+            "link {} -> {} never formed - this branch is carrying no data",
+            link.from, link.to
+        );
+        if let Some(stall) = entry.detail.take() {
+            detail = format!("{detail}; {stall}");
+        }
+        entry.detail = Some(detail);
+    }
+
+    (by_block.into_values().collect(), faults)
 }
 
 /// The cause to report for the session in `slot` whose chain stopped on `side`.
@@ -258,30 +399,68 @@ enum Transition {
     Recovered,
 }
 
-/// What to announce for `health`, given the causes it was last announced as
-/// failed with (`None` if it was not).
-fn transition(
-    health: &BlockHealth,
-    announced: Option<&Vec<BlockHealthCause>>,
-) -> Option<Transition> {
-    match (health.status.is_failed(), announced) {
-        (true, None) => Some(Transition::Failed),
-        (true, Some(causes)) if *causes != health.causes => Some(Transition::CausesChanged),
-        (false, Some(_)) => Some(Transition::Recovered),
-        _ => None,
-    }
+/// What a failed block was last announced with.
+struct Announced {
+    causes: Vec<BlockHealthCause>,
+    faults: Faults,
+    /// Scans in a row that showed a stall not yet announced.
+    stall_strikes: u32,
 }
 
-/// What to announce for `health`, recording the causes it is now announced
-/// with in `failed`, keyed by block id.
+/// What to announce for `health` and `faults`, given what the block was last
+/// announced as failed with (`None` if it was not).
+///
+/// A block with a link that never formed stays failed whatever its pads do, so
+/// there a stall coming or going is a change of its own. A new one is confirmed
+/// over [`CONFIRMATIONS_BEFORE_FAILED`] scans, like the block's first failure.
+fn transition(
+    health: &BlockHealth,
+    faults: Faults,
+    announced: Option<&mut Announced>,
+) -> Option<Transition> {
+    let failed = health.status.is_failed();
+    let Some(announced) = announced else {
+        return failed.then_some(Transition::Failed);
+    };
+    if !failed {
+        return Some(Transition::Recovered);
+    }
+    let new_stall = faults.stalled && !announced.faults.stalled;
+    announced.stall_strikes = if new_stall {
+        announced.stall_strikes + 1
+    } else {
+        0
+    };
+    let stall_changed = if new_stall {
+        announced.stall_strikes >= CONFIRMATIONS_BEFORE_FAILED
+    } else {
+        faults.stalled != announced.faults.stalled
+    };
+    let link_involved = faults.link_failed || announced.faults.link_failed;
+    let changed = announced.causes != health.causes
+        || announced.faults.link_failed != faults.link_failed
+        || (link_involved && stall_changed);
+    changed.then_some(Transition::CausesChanged)
+}
+
+/// What to announce for `health`, recording in `failed`, keyed by block id,
+/// what it is now announced with.
 fn next_transition(
     health: &BlockHealth,
-    failed: &mut HashMap<String, Vec<BlockHealthCause>>,
+    faults: Faults,
+    failed: &mut HashMap<String, Announced>,
 ) -> Option<Transition> {
-    let next = transition(health, failed.get(&health.block_id));
+    let next = transition(health, faults, failed.get_mut(&health.block_id));
     match next {
         Some(Transition::Failed | Transition::CausesChanged) => {
-            failed.insert(health.block_id.clone(), health.causes.clone());
+            failed.insert(
+                health.block_id.clone(),
+                Announced {
+                    causes: health.causes.clone(),
+                    faults,
+                    stall_strikes: 0,
+                },
+            );
         }
         Some(Transition::Recovered) => {
             failed.remove(&health.block_id);
@@ -297,16 +476,18 @@ fn next_transition(
 /// Returns the new snapshot and the `BlockHealthChanged` events for the
 /// blocks whose health changed since the last poll. The task is a thin loop
 /// over this, so the whole path is testable without a timer.
+#[allow(clippy::too_many_arguments)]
 fn poll_block_health(
     elements: &HashMap<String, gst::Element>,
+    unformed_links: &[UnformedLink],
     strikes: &mut HashMap<String, u32>,
-    failed: &mut HashMap<String, Vec<BlockHealthCause>>,
+    failed: &mut HashMap<String, Announced>,
     whip_blocks: &[(String, String)],
     whip_sessions: Option<&WhipSessionManager>,
     flow_id: strom_types::FlowId,
     flow_name: &str,
 ) -> (Vec<BlockHealth>, Vec<strom_types::StromEvent>) {
-    let mut snapshot = scan_block_health(elements);
+    let (mut snapshot, faults) = scan_block_faults(elements, unformed_links);
 
     // Downgrade unconfirmed failures before anything observes the snapshot.
     confirm_failures(&mut snapshot, strikes);
@@ -325,7 +506,8 @@ fn poll_block_health(
 
     let mut announcements = Vec::new();
     for health in &snapshot {
-        match next_transition(health, failed) {
+        let faults = faults.get(&health.block_id).copied().unwrap_or_default();
+        match next_transition(health, faults, failed) {
             Some(Transition::Failed) => {
                 tracing::error!(
                     "Block '{}' in flow '{}' has stopped: {}. The pipeline still reports Playing",
@@ -437,6 +619,7 @@ impl super::PipelineManager {
         let whip_blocks = whip_block_pairs(&self.whip_endpoints);
         let whip_sessions = self.whip_session_manager.clone();
 
+        let unformed_links = self.unformed_links.clone();
         let cached_state = self.cached_state.clone();
         let block_health = self.block_health.clone();
         let events = self.events.clone();
@@ -445,9 +628,8 @@ impl super::PipelineManager {
 
         let task = tokio::spawn(async move {
             let mut interval = health_interval();
-            // Blocks announced as failed, with the causes they were announced
-            // with.
-            let mut failed: HashMap<String, Vec<BlockHealthCause>> = HashMap::new();
+            // Blocks announced as failed, with what they were announced with.
+            let mut failed: HashMap<String, Announced> = HashMap::new();
             let mut strikes: HashMap<String, u32> = HashMap::new();
 
             loop {
@@ -472,6 +654,7 @@ impl super::PipelineManager {
 
                 let (snapshot, announcements) = poll_block_health(
                     &elements,
+                    &unformed_links.unformed(),
                     &mut strikes,
                     &mut failed,
                     &whip_blocks,
@@ -508,6 +691,159 @@ mod tests {
     use std::time::{Duration, Instant};
     use strom_types::{Element, Flow, Link, PropertyValue};
 
+    /// `videoconvert:src` and `audioconvert:sink` have no format in common, so
+    /// a link between them is refused, now and on every retry.
+    fn unlinkable_pair() -> (HashMap<String, gst::Element>, Link) {
+        gst::init().unwrap();
+        let elements: HashMap<String, gst::Element> = [
+            ("vconv", "videoconvert"),
+            ("aconv", "audioconvert"),
+            ("holder", "fakesink"),
+        ]
+        .into_iter()
+        .map(|(id, factory)| {
+            (
+                id.to_string(),
+                gst::ElementFactory::make(factory)
+                    .name(id)
+                    .build()
+                    .expect("element should build"),
+            )
+        })
+        .collect();
+        let link = Link {
+            from: "vconv:src".to_string(),
+            to: "aconv:sink".to_string(),
+        };
+        (elements, link)
+    }
+
+    fn scan_block_health(
+        elements: &HashMap<String, gst::Element>,
+        unformed_links: &[UnformedLink],
+    ) -> Vec<BlockHealth> {
+        scan_block_faults(elements, unformed_links).0
+    }
+
+    fn failure_detail(health: &[BlockHealth], block_id: &str) -> Option<String> {
+        health
+            .iter()
+            .find(|h| h.block_id == block_id && h.status == BlockHealthStatus::Failed)
+            .and_then(|h| h.detail.clone())
+    }
+
+    fn link(from: &str, to: &str) -> Link {
+        Link {
+            from: from.to_string(),
+            to: to.to_string(),
+        }
+    }
+
+    #[test]
+    fn an_unformed_link_fails_the_block_owning_its_source() {
+        let (elements, link) = unlinkable_pair();
+
+        assert!(
+            scan_block_health(&elements, &[])
+                .iter()
+                .all(|h| h.status == BlockHealthStatus::Ok),
+            "nothing is stalled, so the pad-task scan must find nothing"
+        );
+
+        let detail = failure_detail(&scan_block_health(&elements, &[link.into()]), "vconv")
+            .expect("the unformed link must fail the block owning its source");
+        assert!(
+            detail.contains("vconv:src -> aconv:sink"),
+            "the detail must name the link: {}",
+            detail
+        );
+    }
+
+    #[test]
+    fn the_first_unformed_link_names_the_block() {
+        gst::init().unwrap();
+        let elements: HashMap<String, gst::Element> = ["mix:dist", "mix:mv"]
+            .into_iter()
+            .map(|id| {
+                (
+                    id.to_string(),
+                    gst::ElementFactory::make("identity")
+                        .build()
+                        .expect("identity should build"),
+                )
+            })
+            .collect();
+        let unformed = [
+            link("mix:dist:src", "out:sink").into(),
+            link("mix:mv:src", "mv_out:sink").into(),
+        ];
+
+        let detail = failure_detail(&scan_block_health(&elements, &unformed), "mix")
+            .expect("the block must be reported");
+        assert!(
+            detail.contains("mix:dist:src -> out:sink"),
+            "the first unformed link must name the block: {}",
+            detail
+        );
+        assert!(
+            !detail.contains("mix:mv:src"),
+            "only one link is named: {}",
+            detail
+        );
+    }
+
+    /// Reporting a pad that has not appeared yet would mark every `decodebin`
+    /// failed for as long as it takes to typefind.
+    #[test]
+    fn only_a_source_pad_that_exists_or_can_be_requested_is_final() {
+        gst::init().unwrap();
+        let make = |factory: &str| gst::ElementFactory::make(factory).build().unwrap();
+
+        assert!(PipelineManager::source_pad_is_available(
+            &make("videoconvert"),
+            "src"
+        ));
+        assert!(
+            PipelineManager::source_pad_is_available(&make("tee"), "src_1"),
+            "a request pad that was refused is released again, and nothing retries it"
+        );
+        assert!(
+            !PipelineManager::source_pad_is_available(&make("decodebin"), "src_0"),
+            "decodebin's src pads appear once it has typefound"
+        );
+        assert!(
+            !PipelineManager::source_pad_is_available(&make("videoconvert"), "sink"),
+            "a sink pad is not a source pad"
+        );
+    }
+
+    /// A link asking for `src` is tried against every `src_N` a demuxer adds.
+    #[test]
+    fn one_linked_pad_forms_the_link() {
+        let links = UnformedLinks::default();
+        let declared = link("demux:src", "vconv:sink");
+
+        links.record(&declared, "src_0", false);
+        assert_eq!(links.unformed().len(), 1);
+
+        links.record(&declared, "src_1", true);
+        assert!(
+            links.unformed().is_empty(),
+            "the video stream linked, so the audio stream's refusal is not a failure"
+        );
+    }
+
+    /// A publisher that reconnects re-adds the same pad; its latest attempt counts.
+    #[test]
+    fn a_pad_refused_after_it_once_linked_is_unformed() {
+        let links = UnformedLinks::default();
+        let declared = link("whip:src_0", "vconv:sink");
+
+        links.record(&declared, "src_0", true);
+        links.record(&declared, "src_0", false);
+        assert_eq!(links.unformed().len(), 1);
+    }
+
     #[test]
     fn a_failed_block_is_announced_again_when_its_causes_change() {
         // The scan compares causes, not what they say, so a placeholder will do.
@@ -525,9 +861,18 @@ mod tests {
             one_seat.clone(),
         );
 
-        assert_eq!(transition(&failed_one, None), Some(Transition::Failed));
+        let next = |health: &BlockHealth, announced: Option<&Vec<BlockHealthCause>>| {
+            let mut announced = announced.map(|causes| Announced {
+                causes: causes.clone(),
+                faults: Faults::default(),
+                stall_strikes: 0,
+            });
+            transition(health, Faults::default(), announced.as_mut())
+        };
+
+        assert_eq!(next(&failed_one, None), Some(Transition::Failed));
         assert_eq!(
-            transition(
+            next(
                 &health(
                     BlockHealthStatus::Failed,
                     "slot 0 for 4.0 s",
@@ -539,7 +884,7 @@ mod tests {
             "the same causes with a newer duration in the detail are not news"
         );
         assert_eq!(
-            transition(
+            next(
                 &health(
                     BlockHealthStatus::Failed,
                     "slots 0 and 1",
@@ -551,7 +896,7 @@ mod tests {
             "a second seat losing its audio has to reach a client"
         );
         assert_eq!(
-            transition(
+            next(
                 &BlockHealth {
                     block_id: "whip".to_string(),
                     status: BlockHealthStatus::Ok,
@@ -624,7 +969,7 @@ mod tests {
     /// One poll of a WHIP Input block that the pad scan found healthy: the
     /// slots' stalls merged in, then the edge logic the health task runs.
     fn poll(
-        announced: &mut HashMap<String, Vec<BlockHealthCause>>,
+        announced: &mut HashMap<String, Announced>,
         sessions: &[(usize, &SessionActivity)],
     ) -> (BlockHealth, Option<Transition>) {
         let mut snapshot = vec![BlockHealth {
@@ -636,7 +981,7 @@ mod tests {
         merge_whip_stalls(&mut snapshot, "whip", &stalls(sessions));
         assert_eq!(snapshot.len(), 1, "one block gives one entry");
         let health = snapshot.remove(0);
-        let next = next_transition(&health, announced);
+        let next = next_transition(&health, Faults::default(), announced);
         (health, next)
     }
 
@@ -920,6 +1265,7 @@ mod tests {
         let mut failed = HashMap::new();
         let (snapshot, announced) = poll_block_health(
             &elements,
+            &[],
             &mut strikes,
             &mut failed,
             &whip_blocks,
@@ -952,6 +1298,7 @@ mod tests {
         // again.
         let (_, again) = poll_block_health(
             &elements,
+            &[],
             &mut strikes,
             &mut failed,
             &whip_blocks,
@@ -964,6 +1311,7 @@ mod tests {
         // The same flow without a manager has nothing to read.
         let (snapshot, announced) = poll_block_health(
             &elements,
+            &[],
             &mut HashMap::new(),
             &mut HashMap::new(),
             &whip_blocks,
@@ -1120,6 +1468,38 @@ mod tests {
             Link {
                 from: "split".to_string(),
                 to: "q_dangling".to_string(),
+            },
+        ];
+        flow
+    }
+
+    /// A live chain that keeps the pipeline running, plus a declared link between
+    /// two elements with no format in common.
+    ///
+    /// Nothing feeds the unlinkable pair, so no pad task parks and the pad-task
+    /// scan has nothing to find - the same blind spot a real flow presents when
+    /// a block's `allow-not-linked` output tee absorbs the `not-linked` from
+    /// below an unformed link.
+    fn unformed_link_flow() -> Flow {
+        let mut flow = Flow::new("unformed link health test");
+        flow.elements = vec![
+            element(
+                "src",
+                "videotestsrc",
+                &[("is-live", PropertyValue::Bool(true))],
+            ),
+            element("sink", "fakesink", &[("sync", PropertyValue::Bool(false))]),
+            element("vconv", "videoconvert", &[]),
+            element("aconv", "audioconvert", &[]),
+        ];
+        flow.links = vec![
+            Link {
+                from: "src".to_string(),
+                to: "sink".to_string(),
+            },
+            Link {
+                from: "vconv:src".to_string(),
+                to: "aconv:sink".to_string(),
             },
         ];
         flow
@@ -1627,6 +2007,485 @@ mod tests {
         );
 
         manager.stop().expect("pipeline should stop");
+    }
+
+    /// A link that construction could not make and nothing retried. The branch
+    /// below it carries no data, and with no pad task to pause there is nothing
+    /// for the stalled-pad scan to find.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_link_that_never_formed_is_reported_on_a_playing_pipeline() {
+        gst::init().unwrap();
+
+        let mut manager = PipelineManager::new(
+            &unformed_link_flow(),
+            EventBroadcaster::default(),
+            &BlockRegistry::new("test_blocks.json"),
+            vec!["stun:stun.l.google.com:19302".to_string()],
+            "all".to_string(),
+            None,
+            std::path::PathBuf::from("./media"),
+            std::sync::Arc::new(std::sync::Mutex::new(HashMap::new())),
+            Vec::new(),
+        )
+        .expect("pipeline should build");
+
+        manager.start().expect("pipeline should start");
+        assert!(
+            wait_for(
+                || manager.get_state() == strom_types::PipelineState::Playing,
+                Duration::from_secs(10)
+            ),
+            "pipeline never reached Playing"
+        );
+
+        assert!(
+            wait_for(
+                || failure_detail(&manager.get_block_health(), "vconv").is_some(),
+                HEALTH_POLL_INTERVAL * (CONFIRMATIONS_BEFORE_FAILED + 4),
+            ),
+            "the unformed link was not reported: {:?}",
+            manager.get_block_health()
+        );
+
+        let health = manager.get_block_health();
+        let detail = failure_detail(&health, "vconv").unwrap();
+        assert!(
+            detail.contains("vconv:src -> aconv:sink"),
+            "the detail must name the link: {}",
+            detail
+        );
+        // Nothing is stalled: the pad-task scan contributes no failure here, so
+        // removing the unformed-link check leaves this flow reading healthy.
+        assert!(
+            health
+                .iter()
+                .filter(|h| h.status == BlockHealthStatus::Failed)
+                .all(|h| h.block_id == "vconv"),
+            "only the block owning the unformed link should fail: {:?}",
+            health
+        );
+        assert_eq!(manager.get_state(), strom_types::PipelineState::Playing);
+
+        manager.stop().expect("pipeline should stop");
+    }
+
+    /// A link declared twice forms once; the refused repeat is not a failure.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_link_declared_twice_is_healthy_when_it_formed() {
+        let mut flow = fan_out_flow("aconv:sink");
+        flow.links = vec![
+            link("src", "vconv"),
+            link("vconv:src", "vsink:sink"),
+            link("vconv:src", "vsink:sink"),
+            link("aconv", "asink"),
+        ];
+        let health = health_after_playing(&flow, |manager| {
+            let sink = manager.elements.get("vsink").unwrap();
+            assert!(sink.static_pad("sink").unwrap().is_linked());
+        });
+        assert_eq!(failed_blocks(&health), Vec::<&str>::new(), "{:?}", health);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_link_declared_twice_is_reported_when_neither_formed() {
+        let mut flow = fan_out_flow("aconv:sink");
+        flow.elements.retain(|e| e.id != "vsink");
+        flow.links = vec![
+            link("src", "vconv"),
+            link("vconv:src", "aconv:sink"),
+            link("vconv:src", "aconv:sink"),
+            link("aconv", "asink"),
+        ];
+        let health = health_after_playing(&flow, |_| {});
+        assert_eq!(failed_blocks(&health), ["vconv"], "{:?}", health);
+    }
+
+    /// Block outputs on a tee are declared as `src_%u`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_refused_link_from_a_tee_template_is_reported() {
+        let mut flow = fan_out_flow("aconv:sink");
+        flow.elements.retain(|e| e.id != "vsink" && e.id != "vconv");
+        flow.elements.push(element(
+            "split",
+            "tee",
+            &[("allow-not-linked", PropertyValue::Bool(true))],
+        ));
+        flow.links = vec![
+            link("src", "split"),
+            link("split:src_%u", "aconv:sink"),
+            link("aconv", "asink"),
+        ];
+        let health = health_after_playing(&flow, |_| {});
+        assert_eq!(failed_blocks(&health), ["split"], "{:?}", health);
+    }
+
+    #[test]
+    fn only_a_request_template_can_be_named_as_a_source_pad() {
+        gst::init().unwrap();
+        let make = |factory: &str| gst::ElementFactory::make(factory).build().unwrap();
+        assert!(PipelineManager::source_pad_is_available(
+            &make("tee"),
+            "src_%u"
+        ));
+        // decodebin adds its `src_%u` pads by itself, later.
+        assert!(!PipelineManager::source_pad_is_available(
+            &make("decodebin"),
+            "src_%u"
+        ));
+    }
+
+    /// A block with a dead link stays failed, so a stall on another of its
+    /// branches has to be announced as a change.
+    #[test]
+    fn a_stall_behind_a_dead_link_is_announced() {
+        gst::init().unwrap();
+        let block = gst::Bin::with_name("vconv:other");
+        let sink = gst::ElementFactory::make("fakesink")
+            .property("async", false)
+            .build()
+            .unwrap();
+        let pad = gst::Pad::builder(gst::PadDirection::Src)
+            .name("src")
+            .build();
+        block.add_pad(&pad).unwrap();
+        pad.link(&sink.static_pad("sink").unwrap()).unwrap();
+        block.set_state(gst::State::Playing).unwrap();
+        pad.set_active(true).unwrap();
+        let elements: HashMap<String, gst::Element> =
+            [("vconv:other".to_string(), block.clone().upcast())].into();
+
+        let dead = [UnformedLink::from(link("vconv:src", "aconv:sink"))];
+        let mut strikes = HashMap::new();
+        let mut failed = HashMap::new();
+        let mut poll = |unformed: &[UnformedLink]| {
+            let (_, announced) = poll_block_health(
+                &elements,
+                unformed,
+                &mut strikes,
+                &mut failed,
+                &[],
+                None,
+                uuid::Uuid::new_v4(),
+                "test flow",
+            );
+            announced
+                .into_iter()
+                .map(|event| match event {
+                    strom_types::StromEvent::BlockHealthChanged { status, detail, .. } => {
+                        (status, detail.unwrap_or_default())
+                    }
+                    other => panic!("unexpected event: {other:?}"),
+                })
+                .collect::<Vec<_>>()
+        };
+        let link_only = |events: &[(BlockHealthStatus, String)]| {
+            matches!(events, [(BlockHealthStatus::Failed, detail)]
+                if detail.contains("never formed") && !detail.contains("pad task paused"))
+        };
+
+        assert!(poll(&dead).is_empty(), "one scan is not yet a failure");
+        let events = poll(&dead);
+        assert!(link_only(&events), "{events:?}");
+
+        // A single stalled scan is not a stall.
+        park_task(&pad);
+        assert!(poll(&dead).is_empty());
+        pad.stop_task().unwrap();
+        assert!(poll(&dead).is_empty());
+
+        park_task(&pad);
+        assert!(poll(&dead).is_empty());
+        let events = poll(&dead);
+        assert!(
+            matches!(events.as_slice(), [(BlockHealthStatus::Failed, detail)]
+                if detail.contains("never formed") && detail.contains("pad task paused")),
+            "{events:?}"
+        );
+        assert!(poll(&dead).is_empty(), "announced once");
+
+        pad.stop_task().unwrap();
+        let events = poll(&dead);
+        assert!(link_only(&events), "{events:?}");
+
+        let events = poll(&[]);
+        assert!(
+            matches!(events.as_slice(), [(BlockHealthStatus::Ok, _)]),
+            "{events:?}"
+        );
+        block.set_state(gst::State::Null).unwrap();
+    }
+
+    /// Play `flow` until some block is reported failed or the report window
+    /// closes, and return what the health scan last said. `inspect` sees the
+    /// running pipeline before it stops.
+    fn health_after_playing(
+        flow: &Flow,
+        inspect: impl FnOnce(&PipelineManager),
+    ) -> Vec<BlockHealth> {
+        gst::init().unwrap();
+        let mut manager = PipelineManager::new(
+            flow,
+            EventBroadcaster::default(),
+            &BlockRegistry::new("test_blocks.json"),
+            vec!["stun:stun.l.google.com:19302".to_string()],
+            "all".to_string(),
+            None,
+            std::path::PathBuf::from("./media"),
+            std::sync::Arc::new(std::sync::Mutex::new(HashMap::new())),
+            Vec::new(),
+        )
+        .expect("pipeline should build");
+
+        manager.start().expect("pipeline should start");
+        assert!(
+            wait_for(
+                || manager.get_state() == strom_types::PipelineState::Playing,
+                Duration::from_secs(10)
+            ),
+            "pipeline never reached Playing"
+        );
+        wait_for(
+            || {
+                manager
+                    .get_block_health()
+                    .iter()
+                    .any(|h| h.status.is_failed())
+            },
+            HEALTH_POLL_INTERVAL * (CONFIRMATIONS_BEFORE_FAILED + 4),
+        );
+        let health = manager.get_block_health();
+        inspect(&manager);
+        manager.stop().expect("pipeline should stop");
+        health
+    }
+
+    fn failed_blocks(health: &[BlockHealth]) -> Vec<&str> {
+        health
+            .iter()
+            .filter(|h| h.status.is_failed())
+            .map(|h| h.block_id.as_str())
+            .collect()
+    }
+
+    /// `vconv:src` feeds a fakesink and an audioconvert, so construction puts an
+    /// auto-tee on it and the refused link starts from one of the tee's pads.
+    fn fan_out_flow(refused_to: &str) -> Flow {
+        let mut flow = Flow::new("fan-out unformed link health test");
+        flow.elements = vec![
+            element(
+                "src",
+                "videotestsrc",
+                &[("is-live", PropertyValue::Bool(true))],
+            ),
+            element("vconv", "videoconvert", &[]),
+            element("vsink", "fakesink", &[("sync", PropertyValue::Bool(false))]),
+            element("aconv", "audioconvert", &[]),
+            element(
+                "asink",
+                "fakesink",
+                &[
+                    ("sync", PropertyValue::Bool(false)),
+                    ("async", PropertyValue::Bool(false)),
+                ],
+            ),
+        ];
+        flow.links = vec![
+            link("src", "vconv"),
+            link("vconv:src", "vsink:sink"),
+            link("vconv:src", refused_to),
+            link("aconv", "asink"),
+        ];
+        flow
+    }
+
+    /// The failure must land on a block in the flow and name the link the flow
+    /// declares, not the auto-tee construction inserted.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_refused_branch_of_a_fan_out_is_reported_against_its_source() {
+        let health = health_after_playing(&fan_out_flow("aconv:sink"), |_| {});
+        assert_eq!(failed_blocks(&health), ["vconv"], "{:?}", health);
+        let detail = failure_detail(&health, "vconv").unwrap();
+        assert!(
+            detail.contains("vconv:src -> aconv:sink"),
+            "the detail must name the declared link: {}",
+            detail
+        );
+    }
+
+    /// Linking to an element with no pad named requests a pad on the tee and
+    /// releases it again when the link is refused.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_refused_fan_out_branch_naming_no_sink_pad_is_reported() {
+        let health = health_after_playing(&fan_out_flow("aconv"), |_| {});
+        assert_eq!(failed_blocks(&health), ["vconv"], "{:?}", health);
+    }
+
+    /// An audio mixer whose main output goes to a `videoconvert`, which cannot
+    /// take audio, and to whatever else `more` names. Construction puts a
+    /// guard on each of those links.
+    fn mixer_consumer_flow(more: &[&str]) -> Flow {
+        let mut flow = Flow::new("mixer consumer unformed link health test");
+        flow.blocks = vec![strom_types::BlockInstance {
+            id: "mix".to_string(),
+            block_definition_id: "builtin.mixer".to_string(),
+            name: None,
+            properties: HashMap::new(),
+            position: strom_types::block::Position { x: 0.0, y: 0.0 },
+            runtime_data: None,
+            computed_external_pads: None,
+        }];
+        flow.elements = vec![element("vconv", "videoconvert", &[])];
+        flow.links = vec![link("mix:main_out", "vconv:sink")];
+        for id in more {
+            flow.elements.push(element(
+                id,
+                "fakesink",
+                &[
+                    ("sync", PropertyValue::Bool(false)),
+                    ("async", PropertyValue::Bool(false)),
+                ],
+            ));
+            flow.links.push(link("mix:main_out", &format!("{id}:sink")));
+        }
+        flow
+    }
+
+    /// The guard is Strom's own element: the failure stays on the consumer,
+    /// and names the mixer's own output, not the guard.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_refused_mixer_consumer_is_reported_with_the_declared_link() {
+        for more in [&[][..], &["asink"][..]] {
+            let health = health_after_playing(&mixer_consumer_flow(more), |_| {});
+            assert_eq!(failed_blocks(&health), ["vconv"], "{more:?}: {health:?}");
+            let detail = failure_detail(&health, "vconv").unwrap();
+            assert!(
+                detail.contains("link mix:main_out_tee:src_%u -> vconv:sink never formed"),
+                "{more:?}: {detail}"
+            );
+        }
+    }
+
+    /// `decodebin` passes raw video through on a pad it adds once it has
+    /// typefound, after construction has finished.
+    fn late_pad_flow(to: &str) -> Flow {
+        let mut flow = Flow::new("late pad health test");
+        flow.elements = vec![
+            element(
+                "src",
+                "videotestsrc",
+                &[("is-live", PropertyValue::Bool(true))],
+            ),
+            element("dec", "decodebin", &[]),
+            element(
+                "vsink",
+                "fakesink",
+                &[
+                    ("sync", PropertyValue::Bool(false)),
+                    ("async", PropertyValue::Bool(false)),
+                ],
+            ),
+            element("aconv", "audioconvert", &[]),
+            element(
+                "asink",
+                "fakesink",
+                &[
+                    ("sync", PropertyValue::Bool(false)),
+                    ("async", PropertyValue::Bool(false)),
+                ],
+            ),
+        ];
+        flow.links = vec![
+            link("src", "dec"),
+            link("dec:src", to),
+            link("aconv", "asink"),
+        ];
+        flow
+    }
+
+    /// The `pad-added` handler gives a pad it cannot link an auto-tee, so the
+    /// pad has a peer and only the handler's record shows the refusal.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_late_pad_that_cannot_link_is_reported() {
+        let health = health_after_playing(&late_pad_flow("aconv:sink"), |_| {});
+        assert_eq!(failed_blocks(&health), ["dec"], "{:?}", health);
+        let detail = failure_detail(&health, "dec").unwrap();
+        assert!(
+            detail.contains("dec:src -> aconv:sink"),
+            "the detail must name the declared link: {}",
+            detail
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_late_pad_that_links_is_not_reported() {
+        let health = health_after_playing(&late_pad_flow("vsink:sink"), |manager| {
+            let vsink = manager.elements.get("vsink").unwrap();
+            assert!(
+                vsink.static_pad("sink").unwrap().is_linked(),
+                "decodebin's late pad never linked, so this test proves nothing"
+            );
+        });
+        assert!(
+            failed_blocks(&health).is_empty(),
+            "a late pad that linked must read as healthy: {:?}",
+            health
+        );
+    }
+
+    /// `decodebin` unpacks a stream with audio and video into two late pads.
+    /// The flow's one link from `dec:src` is tried against both: the audio pad
+    /// is refused by `videoconvert`, the video pad links.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_late_pad_refused_beside_one_that_linked_is_not_reported() {
+        let mut flow = Flow::new("demuxed late pads health test");
+        flow.elements = vec![
+            element(
+                "vsrc",
+                "videotestsrc",
+                &[("is-live", PropertyValue::Bool(true))],
+            ),
+            element(
+                "asrc",
+                "audiotestsrc",
+                &[("is-live", PropertyValue::Bool(true))],
+            ),
+            element("mux", "matroskamux", &[]),
+            element("dec", "decodebin", &[]),
+            element("vconv", "videoconvert", &[]),
+            element("vsink", "fakesink", &[("sync", PropertyValue::Bool(false))]),
+        ];
+        flow.links = vec![
+            link("vsrc:src", "mux:video_0"),
+            link("asrc:src", "mux:audio_0"),
+            link("mux", "dec"),
+            link("dec:src", "vconv:sink"),
+            link("vconv", "vsink"),
+        ];
+
+        let health = health_after_playing(&flow, |manager| {
+            let vsink = manager.elements.get("vsink").unwrap();
+            let vconv_linked = manager
+                .elements
+                .get("vconv")
+                .unwrap()
+                .static_pad("sink")
+                .unwrap()
+                .is_linked();
+            assert!(
+                vconv_linked && vsink.static_pad("sink").unwrap().is_linked(),
+                "the video pad never linked, so this test proves nothing"
+            );
+            let dec_pads = manager.elements.get("dec").unwrap().src_pads().len();
+            assert_eq!(
+                dec_pads, 2,
+                "decodebin must add an audio and a video pad for the refusal to happen"
+            );
+        });
+        assert!(
+            failed_blocks(&health).is_empty(),
+            "the audio pad's refusal must not fail a link the video pad formed: {:?}",
+            health
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
