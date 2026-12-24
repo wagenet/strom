@@ -185,6 +185,7 @@ fn encoder_delay_samples(encoder_name: &str) -> i64 {
     match encoder_name {
         "voaacenc" => 1600,
         "fdkaacenc" => 2048,
+        "faac" => 1024,
         _ => 0,
     }
 }

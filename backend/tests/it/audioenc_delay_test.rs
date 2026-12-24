@@ -84,7 +84,7 @@ fn onset_ns(sample: &gst::Sample) -> Option<u64> {
 /// Whether an AAC encoder the block picks by default is there. CI has
 /// `voaacenc`.
 fn aac_encoder_available() -> bool {
-    let has_encoder = ["fdkaacenc", "voaacenc"]
+    let has_encoder = ["fdkaacenc", "voaacenc", "faac"]
         .iter()
         .any(|e| gst::ElementFactory::find(e).is_some());
     has_encoder || common::plugins_available(&["voaacenc"])
