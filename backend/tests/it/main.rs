@@ -131,6 +131,7 @@ pub mod thread_port_lifetime_test;
 pub mod thumbnail_tap_gl_test;
 pub mod transition_api_test;
 pub mod video_input_bridge_gl_test;
+pub mod videoenc_gl_nv12_test;
 pub mod videoenc_profile_negotiation_test;
 pub mod videoformat_upstream_caps_test;
 pub mod vision_mixer_bframe_join_srt_test;
