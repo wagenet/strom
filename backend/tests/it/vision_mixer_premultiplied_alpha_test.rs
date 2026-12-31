@@ -367,6 +367,63 @@ async fn cpu_default_mode_leaves_the_source_alone() {
     run.stop();
 }
 
+/// The DSK is converted while off air, so the frame the mixer holds is ready
+/// when it is switched on. `compositor` repeats a pad's last buffer: a source
+/// that delivers nothing more would otherwise go on air unconverted and stay
+/// that way.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial(gl)]
+async fn cpu_dsk_switched_on_shows_a_converted_frame_it_already_held() {
+    let block_id = "vmp_cpu_held";
+    let run = Running::start(
+        "cpu",
+        block_id,
+        Some("premultiplied"),
+        DskSource::TestPattern,
+    );
+    let pipeline = run.manager.pipeline();
+
+    let unpremultiply = pipeline
+        .by_name(&format!("{block_id}:unpremultiply_dsk_0"))
+        .expect("unpremultiply element");
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(1);
+    unpremultiply.static_pad("src").expect("src pad").add_probe(
+        gstreamer::PadProbeType::BUFFER,
+        move |_, info| {
+            if let Some(buffer) = info.buffer() {
+                let map = buffer.map_readable().expect("map DSK buffer");
+                let _ = tx.try_send(map[..4].to_vec());
+            }
+            gstreamer::PadProbeReturn::Ok
+        },
+    );
+    let off_air = run.settle_on(64.0, 3.0);
+    assert_near("DSK off", off_air, 64.0, 3.0);
+    let px = rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("no DSK frame reached the mixer while off air");
+    assert_eq!(px, [255, 255, 255, 128], "off-air frame is not converted");
+
+    // Nothing more arrives, as from a stalled source: only the held frame is
+    // left to show.
+    pipeline
+        .by_name("gfxcaps")
+        .expect("gfxcaps")
+        .static_pad("src")
+        .expect("src pad")
+        .add_probe(gstreamer::PadProbeType::BUFFER, |_, _| {
+            gstreamer::PadProbeReturn::Drop
+        });
+    std::thread::sleep(Duration::from_millis(500));
+
+    run.manager
+        .set_dsk_enabled(block_id, 0, NUM_INPUTS, true)
+        .expect("enable DSK 0");
+    let got = run.settle_on(CORRECT_FULL, 3.0);
+    assert_near("held frame switched on", got, CORRECT_FULL, 3.0);
+    run.stop();
+}
+
 /// Write a premultiplied 50 % white clip, encoded as A420 so the decoded
 /// frames are YUV with alpha and have to be converted before unpremultiplying.
 fn write_premultiplied_clip(path: &std::path::Path) -> Result<(), String> {
@@ -379,10 +436,16 @@ fn write_premultiplied_clip(path: &std::path::Path) -> Result<(), String> {
         "videotestsrc num-buffers=30 pattern=solid-color foreground-color=0x80808080 \
          ! video/x-raw,format=BGRA,width={W},height={H},framerate=30/1 \
          ! videoconvert ! video/x-raw,format=A420 ! avenc_ffv1 ! matroskamux \
-         ! filesink location={}",
-        path.display()
+         ! filesink name=out"
     ))
     .map_err(|e| e.to_string())?;
+    // As a property: a Windows path does not survive the launch-string parser.
+    pipeline
+        .downcast_ref::<gstreamer::Bin>()
+        .ok_or("clip pipeline is not a bin")?
+        .by_name("out")
+        .ok_or("clip pipeline has no filesink")?
+        .set_property("location", path.to_str().ok_or("clip path is not UTF-8")?);
     pipeline
         .set_state(gstreamer::State::Playing)
         .map_err(|e| e.to_string())?;
@@ -393,8 +456,13 @@ fn write_premultiplied_clip(path: &std::path::Path) -> Result<(), String> {
     );
     let _ = pipeline.set_state(gstreamer::State::Null);
     match msg.as_ref().map(|m| m.view()) {
-        Some(gstreamer::MessageView::Eos(_)) => Ok(()),
-        other => Err(format!("clip encode did not finish: {other:?}")),
+        Some(gstreamer::MessageView::Eos(_)) => {}
+        other => return Err(format!("clip encode did not finish: {other:?}")),
+    }
+    // EOS alone does not say that the clip is where the test will read it.
+    match std::fs::metadata(path) {
+        Ok(meta) if meta.len() > 0 => Ok(()),
+        _ => Err(format!("clip was not written to {}", path.display())),
     }
 }
 
